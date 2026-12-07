@@ -75,8 +75,8 @@
   <script>
     "use strict";
 
-    // CONFIGURACIÓN. Rutas relativas a esta página index.html.
-    const ARCHIVO_MIND = "./targets/pagina.mind";
+    // CONFIGURACIÓN. pagina.mind y los videos están junto a index.html en la raíz.
+    const ARCHIVO_MIND = "./pagina.mind";
     const USAR_SONIDO = true; // false: reproducción automática sin voz.
     // Los targets que existen son pagina_1.png a pagina_7.png y pagina_9.png a pagina_67.png.
     // El targetIndex sigue exactamente este orden numérico: la página 1 es índice 0;
@@ -88,7 +88,7 @@
     const CONTENIDOS = PAGINAS.map((pagina, targetIndex) => ({
       targetIndex,
       tipo: "video",
-      archivo: `./videos/pagina_${pagina}.mp4`,
+      archivo: `./pagina_${pagina}.mp4`,
       ancho: 1,
       altoMaximo: null,
       posicion: "0 0 0.02",
