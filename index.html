@@ -22,7 +22,6 @@
     .marco {
       position: relative; width: min(78vw, 340px, 70vh); aspect-ratio: 1;
       border: 1px solid rgba(255,255,255,.28); border-radius: 16px;
-      /* Sin relleno ni sombra: toda la cámara sigue siendo visible. */
     }
     .esquina { position: absolute; width: 36px; height: 36px; border: 3px solid #a3e3cd; }
     .superior-izquierda { top: -2px; left: -2px; border-right: 0; border-bottom: 0; border-radius: 16px 0 0 0; }
@@ -36,8 +35,23 @@
     }
     @keyframes escanear { from { top: 12px; } to { top: calc(100% - 14px); } }
     @media (prefers-reduced-motion: reduce) { .linea { animation: none; top: 50%; } }
+
+    /* Video a pantalla completa */
+    #pantalla-video {
+      position: fixed; inset: 0; z-index: 30; background: #000;
+      width: 100vw; height: 100vh; height: 100dvh;
+    }
+    #reproductor { display: block; width: 100%; height: 100%; object-fit: cover; background: #000; }
+    #sonido {
+      position: absolute; z-index: 2; left: 50%; transform: translateX(-50%);
+      bottom: max(24px, env(safe-area-inset-bottom));
+      min-height: 48px; padding: 12px 20px; border: 0; border-radius: 12px;
+      background: #a3e3cd; color: #10261f; font: bold 15px Arial, sans-serif; cursor: pointer;
+    }
+    #sonido:focus-visible { outline: 3px solid #fff; outline-offset: 4px; }
+
     #acciones {
-      position: fixed; z-index: 20; left: 20px; right: 20px;
+      position: fixed; z-index: 40; left: 20px; right: 20px;
       bottom: max(24px, env(safe-area-inset-bottom));
       display: flex; flex-direction: column; align-items: center; gap: 10px;
     }
@@ -65,7 +79,12 @@
       <span class="linea"></span>
     </div>
   </div>
-  <!-- Solo aparecen si hay un error o el navegador exige autorizar el video. -->
+
+  <div id="pantalla-video" hidden>
+    <video id="reproductor" playsinline webkit-playsinline preload="auto"></video>
+    <button id="sonido" type="button" hidden>🔊 Activar sonido</button>
+  </div>
+
   <div id="acciones" hidden>
     <p id="error" role="alert" hidden></p>
     <button id="accion" type="button" hidden>Reproducir video</button>
@@ -77,39 +96,43 @@
 
     // CONFIGURACIÓN. pagina.mind y los videos están junto a index.html en la raíz.
     const ARCHIVO_MIND = "./pagina.mind";
-    const USAR_SONIDO = true; // false: reproducción automática sin voz.
-    // Los targets que existen son pagina_1.png a pagina_7.png y pagina_9.png a pagina_67.png.
-    // El targetIndex sigue exactamente este orden numérico: la página 1 es índice 0;
-    // las páginas 9–67 continúan desde el índice 7. No hay target para la página 8.
+    const USAR_SONIDO = true;     // false: el video siempre empieza sin sonido.
+    const AJUSTE_VIDEO = "cover"; // "cover" llena toda la pantalla (puede recortar orillas).
+                                  // "contain" muestra el video completo con barras negras.
+    const REPETIR_VIDEO = true;
+    // Targets: pagina_1 a pagina_7 y pagina_9 a pagina_67 (no hay página 8).
+    // La página 1 es índice 0; las páginas 9–67 continúan desde el índice 7.
     const PAGINAS = [
       ...Array.from({ length: 7 }, (_, i) => i + 1),
       ...Array.from({ length: 59 }, (_, i) => i + 9)
     ];
     const CONTENIDOS = PAGINAS.map((pagina, targetIndex) => ({
       targetIndex,
-      tipo: "video",
-      archivo: `./pagina_${pagina}.mp4`,
-      ancho: 1,
-      altoMaximo: null,
-      posicion: "0 0 0.02",
-      rotacion: "0 0 0",
-      repetir: true,
-      reiniciarAlDetectar: true
+      archivo: `./pagina_${pagina}.mp4`
     }));
 
     const visor = document.querySelector("#visor");
     const escaner = document.querySelector("#escaner");
+    const pantallaVideo = document.querySelector("#pantalla-video");
+    const reproductor = document.querySelector("#reproductor");
+    const botonSonido = document.querySelector("#sonido");
     const acciones = document.querySelector("#acciones");
     const errorTexto = document.querySelector("#error");
     const boton = document.querySelector("#accion");
-    const entradas = [];
+    const CLAVE_REINTENTO = "mindReintentoAutomatico";
+
     let escena;
     let sistema;
-    let activa = null;
+    let abierto = null;          // contenido que se está mostrando
     let listo = false;
     let iniciando = false;
     let falloFatal = false;
-    let pausadoPorPestana = false;
+    let arPausadoPorPestana = false;
+
+    reproductor.style.objectFit = AJUSTE_VIDEO;
+    reproductor.loop = REPETIR_VIDEO;
+
+    const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
 
     function limpiarAcciones() {
       acciones.hidden = true;
@@ -118,26 +141,28 @@
     }
 
     function actualizarMarco() {
-      escaner.hidden = Boolean(activa) || document.hidden || falloFatal;
+      escaner.hidden = Boolean(abierto) || document.hidden || falloFatal;
     }
 
-    function ocultar(entrada) {
-      entrada.turno += 1;
-      entrada.reproduciendo = false;
-      entrada.plano.setAttribute("visible", false);
-      if (entrada.config.tipo === "video") entrada.medio.pause();
+    // Si el arranque falla, recarga sola una vez (lo mismo que hacías a mano).
+    function reintentoAutomatico() {
+      try {
+        if (sessionStorage.getItem(CLAVE_REINTENTO)) return false;
+        sessionStorage.setItem(CLAVE_REINTENTO, "1");
+      } catch { return false; }
+      location.reload();
+      return true;
     }
 
     function mostrarError(texto, fatal = false) {
       if (fatal) {
         falloFatal = true;
         listo = false;
-        entradas.forEach(ocultar);
-        activa = null;
+        cerrarVideo();
         if (sistema?.video?.srcObject) {
           sistema.video.srcObject.getTracks().forEach((pista) => pista.stop());
         }
-        sistema?.controller?.stopProcessVideo();
+        try { sistema?.controller?.stopProcessVideo(); } catch {}
       }
       actualizarMarco();
       acciones.hidden = false;
@@ -147,125 +172,93 @@
       boton.textContent = fatal ? "Volver a intentar" : "Reintentar video";
     }
 
-    function ajustar(entrada) {
-      const esVideo = entrada.config.tipo === "video";
-      const w = esVideo ? entrada.medio.videoWidth : entrada.medio.naturalWidth;
-      const h = esVideo ? entrada.medio.videoHeight : entrada.medio.naturalHeight;
-      if (!w || !h) return;
-      let ancho = Number(entrada.config.ancho ?? 1);
-      let alto = ancho * h / w;
-      const maximo = entrada.config.altoMaximo;
-      if (maximo != null && alto > Number(maximo)) {
-        alto = Number(maximo);
-        ancho = alto * w / h;
-      }
-      entrada.plano.setAttribute("width", ancho);
-      entrada.plano.setAttribute("height", alto);
-      entrada.cargada = true;
-      if (activa === entrada && entrada.detectada && !document.hidden && !entrada.error) {
-        entrada.plano.setAttribute("visible", !esVideo || entrada.reproduciendo);
-      }
+    function pedirToque() {
+      acciones.hidden = false;
+      errorTexto.hidden = true;
+      boton.hidden = false;
+      boton.textContent = "Reproducir video";
     }
 
-    async function reproducir(entrada) {
-      if (activa !== entrada || !entrada.detectada || document.hidden || entrada.error) return;
-      const turno = ++entrada.turno;
-      entrada.medio.muted = !USAR_SONIDO;
-      limpiarAcciones();
+    async function reproducirVideo() {
+      const actual = abierto;
+      if (!actual || document.hidden) return;
+      reproductor.muted = !USAR_SONIDO;
       try {
-        await entrada.medio.play();
-        if (activa !== entrada || !entrada.detectada || document.hidden) {
-          entrada.medio.pause();
-          return;
-        }
-        if (turno !== entrada.turno) return;
-        entrada.reproduciendo = true;
-        entrada.plano.setAttribute("visible", entrada.cargada);
-        limpiarAcciones();
+        await reproductor.play();
+        if (abierto === actual) { limpiarAcciones(); botonSonido.hidden = true; }
       } catch (error) {
-        if (activa !== entrada || !entrada.detectada || document.hidden || turno !== entrada.turno) return;
-        entrada.reproduciendo = false;
-        entrada.plano.setAttribute("visible", false);
+        if (abierto !== actual) return;
         if (error.name === "NotAllowedError") {
-          acciones.hidden = false;
-          errorTexto.hidden = true;
-          boton.hidden = false;
-          boton.textContent = "Reproducir video";
+          // El navegador no deja sonido automático: arranca en silencio y ofrece el botón.
+          reproductor.muted = true;
+          try {
+            await reproductor.play();
+            if (abierto === actual) { limpiarAcciones(); botonSonido.hidden = !USAR_SONIDO; }
+          } catch {
+            if (abierto === actual) pedirToque();
+          }
         } else if (error.name !== "AbortError") {
-          mostrarError(`No se pudo reproducir ${entrada.config.archivo}. Revisa el archivo y su formato.`);
+          mostrarError(`No se pudo reproducir ${actual.archivo}. Revisa el archivo y su formato.`);
           console.error(error);
         }
       }
     }
 
-    function encontrada(entrada) {
-      if (!listo || falloFatal) return;
-      entrada.detectada = true;
-      if (activa === entrada) return;
-      entradas.forEach((otra) => { if (otra !== entrada) ocultar(otra); });
-      activa = entrada;
+    // La cámara sigue escaneando detrás del video. Si detecta otra página, cambia el video.
+    // Si es la misma página o se pierde de vista, el video actual sigue reproduciéndose.
+    function abrirVideo(config) {
+      if (abierto === config || !listo || falloFatal || document.hidden) return;
+      abierto = config;
+      reproductor.pause();
       limpiarAcciones();
       actualizarMarco();
-      if (entrada.error) {
-        mostrarError(`No se encontró ${entrada.config.archivo}. Revisa su ruta en GitHub.`);
-        return;
-      }
-      entrada.plano.setAttribute("visible", entrada.config.tipo === "imagen" && entrada.cargada && !document.hidden);
-      if (entrada.config.tipo === "video") {
-        if (entrada.config.reiniciarAlDetectar && entrada.medio.readyState >= 1) entrada.medio.currentTime = 0;
-        void reproducir(entrada);
-      }
+      botonSonido.hidden = true;
+      pantallaVideo.hidden = false;
+      reproductor.src = config.archivo;
+      void reproducirVideo();
     }
 
-    function perdida(entrada) {
-      entrada.detectada = false;
-      ocultar(entrada);
-      if (activa !== entrada) return;
-      activa = null;
+    function cerrarVideo() {
+      if (!abierto) return;
+      abierto = null;
+      reproductor.pause();
+      reproductor.removeAttribute("src");
+      reproductor.load();
+      pantallaVideo.hidden = true;
+      botonSonido.hidden = true;
       limpiarAcciones();
       actualizarMarco();
     }
 
-    function crearEntrada(config, orden, assets) {
-      const esVideo = config.tipo === "video";
-      const medio = document.createElement(esVideo ? "video" : "img");
-      medio.id = `medio-${orden}`;
-      medio.crossOrigin = "anonymous";
-      if (esVideo) {
-        medio.preload = "metadata";
-        medio.muted = true;
-        medio.loop = config.repetir !== false;
-        medio.setAttribute("muted", "");
-        medio.setAttribute("playsinline", "");
-        medio.setAttribute("webkit-playsinline", "");
-      } else medio.alt = "Imagen de realidad aumentada";
-      const ancla = document.createElement("a-entity");
-      ancla.id = `dibujo-${config.targetIndex}`;
-      ancla.setAttribute("mindar-image-target", `targetIndex: ${config.targetIndex}`);
-      const plano = document.createElement(esVideo ? "a-video" : "a-image");
-      plano.id = `contenido-${config.targetIndex}`;
-      plano.setAttribute("src", `#${medio.id}`);
-      plano.setAttribute("width", 1);
-      plano.setAttribute("height", 1);
-      plano.setAttribute("visible", false);
-      plano.setAttribute("position", config.posicion || "0 0 0.02");
-      plano.setAttribute("rotation", config.rotacion || "0 0 0");
-      plano.setAttribute("material", "shader: flat; side: double; color: #ffffff; opacity: 1");
-      const entrada = { config, medio, ancla, plano, cargada: false, detectada: false, reproduciendo: false, error: false, turno: 0 };
-      medio.addEventListener(esVideo ? "loadedmetadata" : "load", () => ajustar(entrada));
-      medio.addEventListener("error", () => {
-        entrada.error = true;
-        ocultar(entrada);
-        if (activa === entrada) mostrarError(`No se pudo cargar ${config.archivo}. Revisa nombre, ruta y formato.`);
-        console.error("Error al cargar contenido:", config.archivo, medio.error);
-      });
-      ancla.addEventListener("targetFound", () => encontrada(entrada));
-      ancla.addEventListener("targetLost", () => perdida(entrada));
-      assets.appendChild(medio);
-      medio.src = config.archivo;
-      ancla.appendChild(plano);
-      escena.appendChild(ancla);
-      entradas.push(entrada);
+    reproductor.addEventListener("error", () => {
+      if (!abierto || !reproductor.getAttribute("src")) return;
+      console.error("Error al cargar video:", abierto.archivo, reproductor.error);
+      mostrarError(`No se pudo cargar ${abierto.archivo}. Revisa nombre, ruta y formato.`);
+    });
+
+    async function descargarMind() {
+      let ultimoError;
+      for (let intento = 0; intento < 3; intento++) {
+        if (intento) await esperar(1200 * intento);
+        try {
+          const respuesta = await fetch(ARCHIVO_MIND, { cache: "no-cache" });
+          const tipo = respuesta.headers.get("content-type") || "";
+          if (!respuesta.ok) {
+            ultimoError = new Error(`No se encontró ${ARCHIVO_MIND} (HTTP ${respuesta.status}).`);
+            continue;
+          }
+          if (tipo.includes("text/html")) {
+            ultimoError = new Error("La ruta del .mind devuelve una página HTML, no el archivo de reconocimiento.");
+            continue;
+          }
+          const datos = await respuesta.blob();
+          if (!datos.size) { ultimoError = new Error(`${ARCHIVO_MIND} está vacío.`); continue; }
+          return datos;
+        } catch {
+          ultimoError = new Error(`No se pudo descargar ${ARCHIVO_MIND}.`);
+        }
+      }
+      throw ultimoError;
     }
 
     async function iniciar() {
@@ -276,56 +269,58 @@
         return;
       }
       try {
-        const respuesta = await fetch(ARCHIVO_MIND, { cache: "no-cache" });
-        if (!respuesta.ok) throw new Error(`No se encontró ${ARCHIVO_MIND} (HTTP ${respuesta.status}).`);
-        if ((respuesta.headers.get("content-type") || "").includes("text/html")) {
-          throw new Error("La ruta del .mind devuelve una página HTML, no el archivo de reconocimiento.");
-        }
-        if (respuesta.body) await respuesta.body.cancel();
+        // Se descarga una sola vez y se le pasa a MindAR ya cargado.
+        const datos = await descargarMind();
+        sistema.imageTargetSrc = URL.createObjectURL(datos);
         sistema.start();
       } catch (error) {
-        mostrarError(`${error.message} Revisa la ruta del .mind y tu conexión.`, true);
+        if (reintentoAutomatico()) return;
+        mostrarError(`${error.message} Revisa tu conexión y vuelve a intentar.`, true);
       }
     }
 
     function preparar() {
       if (!window.AFRAME || !AFRAME.components["mindar-image"]) {
+        if (reintentoAutomatico()) return;
         mostrarError("No se cargaron las bibliotecas. Revisa tu conexión y vuelve a intentar.", true);
         return;
       }
-      try {
-        if (!CONTENIDOS.length) throw new Error("Añade al menos un contenido.");
-        const indices = new Set();
-        for (const c of CONTENIDOS) {
-          if (!Number.isInteger(c.targetIndex) || c.targetIndex < 0 || indices.has(c.targetIndex)) throw new Error("Usa un targetIndex entero y distinto para cada dibujo.");
-          if (!["video", "imagen"].includes(c.tipo) || !c.archivo) throw new Error("Cada contenido requiere tipo y archivo.");
-          if (!(Number(c.ancho ?? 1) > 0) || (c.altoMaximo != null && !(Number(c.altoMaximo) > 0))) throw new Error("Revisa ancho y altoMaximo: deben ser positivos.");
-          indices.add(c.targetIndex);
+      const indices = new Set();
+      for (const c of CONTENIDOS) {
+        if (!Number.isInteger(c.targetIndex) || c.targetIndex < 0 || indices.has(c.targetIndex) || !c.archivo) {
+          mostrarError("Revisa la lista de contenidos: cada dibujo necesita un targetIndex distinto y un archivo.", true);
+          return;
         }
-      } catch (error) { mostrarError(error.message, true); return; }
+        indices.add(c.targetIndex);
+      }
       escena = document.createElement("a-scene");
       escena.setAttribute("mindar-image", `imageTargetSrc: ${ARCHIVO_MIND}; autoStart: false; maxTrack: 1; uiLoading: no; uiScanning: no; uiError: no;`);
       escena.setAttribute("renderer", "colorManagement: true; antialias: true; alpha: true");
       escena.setAttribute("xr-mode-ui", "enabled: false");
       escena.setAttribute("device-orientation-permission-ui", "enabled: false");
       escena.setAttribute("loading-screen", "enabled: false");
-      const assets = document.createElement("a-assets");
-      assets.setAttribute("timeout", "10000");
-      escena.appendChild(assets);
       const camara = document.createElement("a-camera");
       camara.setAttribute("position", "0 0 0");
       camara.setAttribute("look-controls", "enabled: false");
       camara.setAttribute("wasd-controls", "enabled: false");
       escena.appendChild(camara);
-      CONTENIDOS.forEach((c, i) => crearEntrada(c, i, assets));
+      // Los videos ya no se precargan: cada uno se descarga solo cuando se detecta su página.
+      CONTENIDOS.forEach((config) => {
+        const ancla = document.createElement("a-entity");
+        ancla.id = `dibujo-${config.targetIndex}`;
+        ancla.setAttribute("mindar-image-target", `targetIndex: ${config.targetIndex}`);
+        ancla.addEventListener("targetFound", () => abrirVideo(config));
+        escena.appendChild(ancla);
+      });
       escena.addEventListener("renderstart", () => {
         sistema = escena.systems["mindar-image-system"];
-        void iniciar(); // Sin pantalla de bienvenida ni botón de inicio.
+        void iniciar();
       }, { once: true });
       escena.addEventListener("arReady", () => {
         if (falloFatal) return;
         listo = true;
         iniciando = false;
+        try { sessionStorage.removeItem(CLAVE_REINTENTO); } catch {}
         limpiarAcciones();
         actualizarMarco();
       });
@@ -336,33 +331,42 @@
     }
 
     boton.addEventListener("click", () => {
-      if (falloFatal) { location.reload(); return; }
-      if (activa?.config.tipo === "video") {
-        if (activa.error) { location.reload(); return; }
-        void reproducir(activa);
+      if (falloFatal) {
+        try { sessionStorage.removeItem(CLAVE_REINTENTO); } catch {}
+        location.reload();
+        return;
       }
+      if (abierto) {
+        if (reproductor.error) { const c = abierto; cerrarVideo(); abrirVideo(c); return; }
+        void reproducirVideo();
+      }
+    });
+    botonSonido.addEventListener("click", () => {
+      reproductor.muted = false;
+      botonSonido.hidden = true;
+      reproductor.play().catch(() => pedirToque());
     });
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
-        entradas.forEach(ocultar);
+        reproductor.pause();
         limpiarAcciones();
         actualizarMarco();
-        if (listo && sistema?.controller) {
-          sistema.pause(true);
-          pausadoPorPestana = true;
+        if (listo && !arPausadoPorPestana) {
+          try { sistema.pause(true); arPausadoPorPestana = true; } catch {}
         }
-      } else if (listo && !falloFatal) {
-        if (pausadoPorPestana) { sistema.unpause(); pausadoPorPestana = false; }
+      } else if (!falloFatal) {
         actualizarMarco();
-        if (activa?.detectada && !activa.error) {
-          activa.plano.setAttribute("visible", activa.config.tipo === "imagen" && activa.cargada);
-          if (activa.config.tipo === "video") void reproducir(activa);
+        if (arPausadoPorPestana) {
+          arPausadoPorPestana = false;
+          try { sistema.unpause(); } catch {}
         }
+        if (abierto) void reproducirVideo();
       }
     });
     window.addEventListener("unhandledrejection", (evento) => {
       if (iniciando && !listo && !falloFatal) {
         console.error(evento.reason);
+        if (reintentoAutomatico()) return;
         mostrarError("No se pudo iniciar el reconocimiento. Revisa que el .mind sea válido y permite la cámara.", true);
       }
     });
