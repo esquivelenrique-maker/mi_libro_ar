@@ -39,9 +39,18 @@
     /* Video a pantalla completa */
     #pantalla-video {
       position: fixed; inset: 0; z-index: 30; background: #000;
-      width: 100vw; height: 100vh; height: 100dvh;
+      width: 100vw; height: 100vh; height: 100dvh; overflow: hidden;
     }
-    #reproductor { display: block; width: 100%; height: 100%; object-fit: cover; background: #000; }
+    /* Fondo: la misma animación ampliada y desenfocada para llenar los huecos. */
+    #fondo {
+      position: absolute; left: -8%; top: -8%; width: 116%; height: 116%;
+      filter: blur(22px) brightness(.75); pointer-events: none;
+    }
+    /* Animación principal: lo más grande posible, siempre completa. */
+    #reproductor {
+      position: relative; z-index: 1; display: block; width: 100%; height: 100%;
+      object-fit: contain; background: transparent;
+    }
     #sonido {
       position: absolute; z-index: 2; left: 50%; transform: translateX(-50%);
       bottom: max(24px, env(safe-area-inset-bottom));
@@ -81,7 +90,8 @@
   </div>
 
   <div id="pantalla-video" hidden>
-    <video id="reproductor" playsinline webkit-playsinline preload="auto"></video>
+    <canvas id="fondo" aria-hidden="true"></canvas>
+    <video id="reproductor"playsinline webkit-playsinline preload="auto"></video>
     <button id="sonido" type="button" hidden>🔊 Activar sonido</button>
   </div>
 
@@ -97,8 +107,10 @@
     // CONFIGURACIÓN. pagina.mind y los videos están junto a index.html en la raíz.
     const ARCHIVO_MIND = "./pagina.mind";
     const USAR_SONIDO = true;     // false: el video siempre empieza sin sonido.
-    const AJUSTE_VIDEO = "cover"; // "cover" llena toda la pantalla (puede recortar orillas).
-                                  // "contain" muestra el video completo con barras negras.
+    const AJUSTE_VIDEO = "contain"; // "contain": la animación se ve completa y lo más grande posible, sin recortes.
+                                    // "cover": llena toda la pantalla pero recorta las orillas.
+    const FONDO_DESENFOCADO = true; // true: los espacios sobrantes se llenan con la misma animación desenfocada.
+                                    // false: los espacios sobrantes quedan en negro.
     const REPETIR_VIDEO = true;
     // Targets: pagina_1 a pagina_7 y pagina_9 a pagina_67 (no hay página 8).
     // La página 1 es índice 0; las páginas 9–67 continúan desde el índice 7.
@@ -129,8 +141,40 @@
     let falloFatal = false;
     let arPausadoPorPestana = false;
 
+    const fondo = document.querySelector("#fondo");
+    const pincel = fondo.getContext("2d");
+    let cuadroFondo = 0;
+
     reproductor.style.objectFit = AJUSTE_VIDEO;
     reproductor.loop = REPETIR_VIDEO;
+    fondo.hidden = !FONDO_DESENFOCADO;
+
+    // Dibuja la animación en pequeño (barato) y el CSS la amplía y desenfoca.
+    function pintarFondo() {
+      cuadroFondo = 0;
+      if (!abierto || !FONDO_DESENFOCADO) return;
+      const vw = reproductor.videoWidth, vh = reproductor.videoHeight;
+      if (vw && vh && !document.hidden && reproductor.readyState >= 2) {
+        const ancho = 48;
+        const alto = Math.max(1, Math.round(ancho * innerHeight / innerWidth));
+        if (fondo.width !== ancho || fondo.height !== alto) { fondo.width = ancho; fondo.height = alto; }
+        // Recorte tipo "cover" solo para el fondo; la animación principal nunca se recorta.
+        const escala = Math.max(ancho / vw, alto / vh);
+        const sw = ancho / escala, sh = alto / escala;
+        try { pincel.drawImage(reproductor, (vw - sw) / 2, (vh - sh) / 2, sw, sh, 0, 0, ancho, alto); } catch {}
+      }
+      cuadroFondo = requestAnimationFrame(pintarFondo);
+    }
+
+    function iniciarFondo() {
+      if (FONDO_DESENFOCADO && !cuadroFondo) cuadroFondo = requestAnimationFrame(pintarFondo);
+    }
+
+    function detenerFondo() {
+      if (cuadroFondo) cancelAnimationFrame(cuadroFondo);
+      cuadroFondo = 0;
+      pincel.clearRect(0, 0, fondo.width, fondo.height);
+    }
 
     const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -215,6 +259,7 @@
       botonSonido.hidden = true;
       pantallaVideo.hidden = false;
       reproductor.src = config.archivo;
+      iniciarFondo();
       void reproducirVideo();
     }
 
@@ -224,6 +269,7 @@
       reproductor.pause();
       reproductor.removeAttribute("src");
       reproductor.load();
+      detenerFondo();
       pantallaVideo.hidden = true;
       botonSonido.hidden = true;
       limpiarAcciones();
@@ -360,7 +406,7 @@
           arPausadoPorPestana = false;
           try { sistema.unpause(); } catch {}
         }
-        if (abierto) void reproducirVideo();
+        if (abierto) { iniciarFondo(); void reproducirVideo(); }
       }
     });
     window.addEventListener("unhandledrejection", (evento) => {
